@@ -2,6 +2,7 @@
   "job_id": "demo",
   "key_field": "key",
   "page_size": 4,
+  "mode": "static",
   "segments": [
     {
       "path": "segments/run-000.jsonl",

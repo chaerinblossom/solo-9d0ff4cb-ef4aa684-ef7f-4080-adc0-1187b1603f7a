@@ -67,7 +67,8 @@ def start_server(work: Path, mount: Path) -> subprocess.Popen:
     env = os.environ.copy()
     env["MERGE_MOUNT_DIR"] = str(mount)
     env["MERGE_WORK_DIR"] = str(work)
-    env["PYTHONPATH"] = str(ROOT)
+    # 追加而不是覆盖，保留调用方已有的依赖路径
+    env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app",
          "--host", "127.0.0.1", "--port", "8765", "--log-level", "warning"],

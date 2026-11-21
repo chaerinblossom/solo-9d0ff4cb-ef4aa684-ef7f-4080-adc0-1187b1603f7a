@@ -10,9 +10,12 @@ services:
       MERGE_MOUNT_DIR: /data/input
       MERGE_WORK_DIR: /data/work
     volumes:
-      # 各路 JSONL 段文件挂这里；归并发布后服务会回收（删除）已消费完的段
+      # 各路 JSONL 段文件挂这里；归并发布后服务会回收（删除）已消费完的段。
+      # 追加模式（mode="append"）下排序进程也向这里的各路段文件末尾追加，
+      # 因此必须是可写挂载；在宿主机直接改文件即可在 /docs 演示半行/封段。
       - ./sample/input:/data/input
-      # 状态 state.json 与已发布页持久化在这里，容器重建后可续跑
+      # 状态 state.json（含封段标记、偏移、last_key）与已发布页持久化在这里，
+      # 容器重建后可续跑
       - merge-work:/data/work
     restart: unless-stopped
     healthcheck:

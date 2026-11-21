@@ -1,4 +1,4 @@
-"""归并引擎：k 路归并 + 分页发布 + 段文件回收 + 断点续跑。
+"""归并引擎：k 路归并 + 分页发布 + 段文件回收 + 断点续跑 + 追加模式。
 
 设计要点
 --------
@@ -15,7 +15,15 @@
    自身的崩溃产生。
 4. 续跑：状态只记录各路下一条待比较记录的字节偏移和已发布页数，
    进程重启后打开文件 ``seek(offset)`` 继续，未发布记录重新参与
-   归并，整批不丢不重。
+   归并，整批不丢不重。封段标记与已发布进度同样落在 state.json，
+   重启后继续有效。
+5. 追加模式（``mode="append"``）：登记时排序进程可能仍在向各路
+   独占的段文件里按整数键非降序追加换行结束的 JSONL。段文件可以
+   尚不存在，也允许末尾留着未写完的半行；推进时若任一**未封段**
+   暂时读不到下一条完整记录（文件缺失 / 末行无换行），整轮推进
+   停在等待态：不从其他路继续取，不发短页，已发布进度原样保留，
+   并报告在等哪些段。只有所有段都封口（sealed）且读尽，才允许
+   发末页短页并结束作业。
 """
 
 from __future__ import annotations
@@ -34,7 +42,9 @@ from .models import (
     JobStatus,
     PageMeta,
     RunResult,
+    SealResult,
     SegmentState,
+    WaitingSegment,
 )
 
 STATE_FILENAME = "state.json"
@@ -100,14 +110,27 @@ class JobNotFound(EngineError):
     pass
 
 
+class SegmentNotFound(EngineError):
+    """作业内找不到该 order 的段。"""
+
+
+class SegmentNotReady(EngineError):
+    """封段前置条件不满足（末行还没写完），HTTP 层映射为 409。"""
+
+
 @dataclass
 class _RunReader:
     """某一路在一次 advance 内的运行态。"""
 
     index: int
     state: SegmentState
-    f: Any  # 已打开的文本文件对象
+    f: Any | None  # 已打开的文本文件对象；等待态（文件缺失）时为 None
     seq: int  # 路内下一条记录的行序号（仅用于堆排序，不持久化）
+    wait_reason: str | None = None  # None=正常；"missing"/"partial_line"/"eof"
+    # 本轮在该路上已读出的最大键（含预读进堆的条目）。仅在成功发布后
+    # 才回写到 state.last_key；等待中止随句柄丢弃，重开时仍以持久化
+    # 的 state.last_key 为校验基准，不会把半行/未发布行算进基准
+    last_key: int | None = None
 
 
 @dataclass
@@ -121,9 +144,12 @@ class _HeapEntry:
     run_index: int = field(compare=False)
     offset: int = field(default=0, compare=False)
     raw: bytes = field(default=b"", compare=False)
+    # 该记录在路内的前一个键：校验用，随条目走，等待中止时随句柄一起丢弃，
+    # 不会污染持久化的 state.last_key
+    prev_key: int | None = field(default=None, compare=False)
 
     def __lt__(self, other: "_HeapEntry") -> bool:
-        return (self.key, self.order, self.seq) < (other.key, other.order, other.seq)
+        return (self.key, self.order, self.seq) < (other.key, other.order, self.seq)
 
 
 class MergeService:
@@ -199,6 +225,7 @@ class MergeService:
                 same = (
                     existing.key_field == req.key_field
                     and existing.page_size == req.page_size
+                    and existing.mode == req.mode
                     and [s.path for s in existing.segments] == [s.path for s in req.segments]
                     and [s.order for s in existing.segments] == [s.order for s in req.segments]
                 )
@@ -206,20 +233,41 @@ class MergeService:
                     return existing
                 raise EngineError(f"作业 {req.job_id} 已存在且登记参数不一致")
 
-            # 校验段文件：存在、可读、键为整数且全局非降序
+            # 校验段文件。
+            # - static：必须存在且完整、键为整数且全局非降序；
+            # - append：允许文件尚不存在；存在时只校验已写完（带换行）的
+            #   完整行，末尾半行留给写入方补齐后再读。
+            append = req.mode == "append"
             seg_states: list[SegmentState] = []
             for seg in req.segments:
                 p = self._segment_path(seg.path)
                 if not p.is_file():
+                    if append:
+                        seg_states.append(
+                            SegmentState(path=seg.path, order=seg.order, sealed=False)
+                        )
+                        continue
                     raise EngineError(f"段文件不存在: {seg.path}")
-                self._validate_sorted_segment(p, req.key_field, seg.path)
-                seg_states.append(SegmentState(path=seg.path, order=seg.order))
+                last_key = self._validate_sorted_segment(
+                    p, req.key_field, seg.path, allow_partial_tail=append
+                )
+                seg_states.append(
+                    SegmentState(
+                        path=seg.path,
+                        order=seg.order,
+                        sealed=not append,
+                        # static 登记时已全量排序校验，归并阶段不再重复检查；
+                        # append 只校验了当前完整行，后续追加要靠 last_key 续查
+                        last_key=last_key if append else None,
+                    )
+                )
 
             job_dir.mkdir(parents=True, exist_ok=True)
             status = JobStatus(
                 job_id=req.job_id,
                 key_field=req.key_field,
                 page_size=req.page_size,
+                mode=req.mode,
                 segments=seg_states,
                 published_pages=0,
                 total_published_rows=0,
@@ -230,25 +278,106 @@ class MergeService:
             self._write_state(req.job_id, status)
             return status
 
-    def _validate_sorted_segment(self, path: Path, key_field: str, rel: str) -> None:
-        """流式校验：每行是 JSON 对象，键为整数，且键非降序。"""
+    def _validate_sorted_segment(
+        self,
+        path: Path,
+        key_field: str,
+        rel: str,
+        allow_partial_tail: bool = False,
+        partial_error: type[EngineError] = EngineError,
+    ) -> int | None:
+        """流式校验：每行是 JSON 对象，键为整数，且键非降序。
+
+        ``allow_partial_tail=True``（追加模式登记）时，文件末尾未以换行
+        结束的半行视为写入进行中，跳过不校验；封段时不允许半行，抛
+        ``partial_error``（默认 :class:`EngineError`，封段传
+        :class:`SegmentNotReady` 以映射 409）。
+        返回最后一个通过校验的整数键（没有完整行时为 None）。
+        """
         prev: int | None = None
         with open(path, "rb") as f:
             for lineno, raw in enumerate(f, 1):
                 if not raw.strip():
                     continue
-                try:
-                    rec = json.loads(raw)
-                except json.JSONDecodeError as e:
-                    raise EngineError(f"{rel}:{lineno} 不是合法 JSON: {e}") from e
-                if not isinstance(rec, dict):
-                    raise EngineError(f"{rel}:{lineno} 不是 JSON 对象")
-                key = rec.get(key_field)
-                if not isinstance(key, int) or isinstance(key, bool):
-                    raise EngineError(f"{rel}:{lineno} 键字段 {key_field!r} 不是整数")
-                if prev is not None and key < prev:
-                    raise EngineError(f"{rel}:{lineno} 键 {key} 小于前一键 {prev}，段未排序")
-                prev = key
+                if not raw.endswith(b"\n"):
+                    if allow_partial_tail:
+                        break
+                    raise partial_error(
+                        f"{rel}:{lineno} 末行未以换行结束，记录尚未写完"
+                    )
+                self._check_line(raw, key_field, rel, lineno, prev)
+                prev = json.loads(raw)[key_field]
+        return prev
+
+    @staticmethod
+    def _check_line(
+        raw: bytes, key_field: str, rel: str, lineno: int, prev: int | None
+    ) -> None:
+        try:
+            rec = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise EngineError(f"{rel}:{lineno} 不是合法 JSON: {e}") from e
+        if not isinstance(rec, dict):
+            raise EngineError(f"{rel}:{lineno} 不是 JSON 对象")
+        key = rec.get(key_field)
+        if not isinstance(key, int) or isinstance(key, bool):
+            raise EngineError(f"{rel}:{lineno} 键字段 {key_field!r} 不是整数")
+        if prev is not None and key < prev:
+            raise EngineError(f"{rel}:{lineno} 键 {key} 小于前一键 {prev}，段未排序")
+
+    # ------------------------------------------------------------------ #
+    # 封段（append 模式）
+    # ------------------------------------------------------------------ #
+    def seal_segment(self, job_id: str, order: int) -> SealResult:
+        """宣告某一路写完并封口。
+
+        - 末行未写完（无换行结束）时拒绝（:class:`SegmentNotReady`）；
+        - 已封口 / static 模式的段重复调用不改变任何进度，原样返回；
+        - 段文件缺失视同空段，允许直接封口；
+        - 封口前对整段做一次全量排序校验，写入方违约（坏 JSON / 键非
+          整数 / 键回退）在这里集中暴露。
+        """
+        with self._get_lock(job_id):
+            status = self._read_state(job_id)
+            seg = next((s for s in status.segments if s.order == order), None)
+            if seg is None:
+                raise SegmentNotFound(f"作业 {job_id} 不存在 order={order} 的段")
+            if seg.sealed:
+                # 幂等：重复封段不改变进度
+                return SealResult(
+                    order=seg.order,
+                    path=seg.path,
+                    sealed=True,
+                    sealed_already=True,
+                    status=status,
+                )
+            if seg.exhausted or seg.reclaimed:
+                # 防御性分支：正常流程下未封段不会先耗尽
+                raise EngineError(f"段 {seg.path} 已消费完，不能再封段")
+
+            p = self._segment_path(seg.path)
+            if p.exists():
+                # 全量校验：半行直接拒绝（409），不允许带半行封口。
+                # 注意这里只验证、不回写 last_key：last_key 是“归并已
+                # 消费到的键”，只能随发布推进；封段时文件里可能还有大量
+                # 未归并的记录，提前推进会让后续读取的路内校验基准错位。
+                self._validate_sorted_segment(
+                    p,
+                    status.key_field,
+                    seg.path,
+                    allow_partial_tail=False,
+                    partial_error=SegmentNotReady,
+                )
+            # 文件从未出现视同空段；两种情况 last_key 都维持原值
+            seg.sealed = True
+            self._write_state(job_id, status)
+            return SealResult(
+                order=seg.order,
+                path=seg.path,
+                sealed=True,
+                sealed_already=False,
+                status=status,
+            )
 
     # ------------------------------------------------------------------ #
     # 启动恢复
@@ -298,6 +427,29 @@ class MergeService:
         with self._get_lock(job_id):
             return self._advance_locked(job_id)
 
+    def _waiting_result(
+        self, status: JobStatus, readers: dict[int, _RunReader]
+    ) -> AdvanceResult:
+        waiting = [
+            WaitingSegment(order=r.state.order, path=r.state.path, reason=r.wait_reason)
+            for r in readers.values()
+            if r.wait_reason is not None
+        ]
+        # 关闭本轮打开的句柄；等待态不落任何状态，偏移/进度原样保留
+        for r in readers.values():
+            if r.f is not None:
+                r.f.close()
+        return AdvanceResult(
+            page_no=None,
+            page_size=status.page_size,
+            rows=0,
+            finished=False,
+            reclaimed=[],
+            # order 已唯一，按路序输出更稳定
+            waiting=sorted(waiting, key=lambda w: w.order),
+            status=status,
+        )
+
     def _advance_locked(self, job_id: str) -> AdvanceResult:
         status = self._open_job(job_id)
         if status.finished:
@@ -307,6 +459,7 @@ class MergeService:
                 rows=0,
                 finished=True,
                 reclaimed=[],
+                waiting=[],
                 status=status,
             )
 
@@ -315,23 +468,58 @@ class MergeService:
         readers: dict[int, _RunReader] = {}
         heap: list[_HeapEntry] = []
 
-        # 打开每一路，seek 到持久化偏移，载入第一条待比较记录
+        # 打开每一路，seek 到持久化偏移，载入第一条待比较记录。
+        # 未封段可能暂时给不出完整记录，三种等待态：
+        #   missing       段文件还没出现（最小键完全未知，整轮屏障）
+        #   partial_line  末行是没写完的半行（下一条键未知，整轮屏障）
+        #   eof           当前完整行已读完，等写入方追加下一条
+        # 初始载入时只有 missing/partial_line 挡住整轮；干净 EOF 不屏障：
+        # 该路 offset 之前的记录都已参与过归并，它作为堆外路参与本轮，
+        # 若页面需要它补读而仍 EOF，再在归并循环里转入 eof 等待。
         for idx, seg in enumerate(status.segments):
             if seg.exhausted:
                 continue
             p = self._segment_path(seg.path)
             if not p.exists():
+                if not seg.sealed:
+                    readers[idx] = _RunReader(
+                        index=idx,
+                        state=seg,
+                        f=None,
+                        seq=0,
+                        wait_reason="missing",
+                        last_key=seg.last_key,
+                    )
+                    continue
+                if seg.last_key is None and seg.offset == 0:
+                    # 封口时文件就从未出现：空段，按 EOF 处理，发布后耗尽
+                    continue
                 raise EngineError(
                     f"段文件 {seg.path} 已不存在但作业尚未消费完，无法续跑"
                 )
             f = open(p, "rb")
             f.seek(seg.offset)
-            reader = _RunReader(index=idx, state=seg, f=f, seq=0)
+            reader = _RunReader(
+                index=idx, state=seg, f=f, seq=0, last_key=seg.last_key
+            )
             readers[idx] = reader
             entry = self._next_entry(reader, key_field)
-            if entry is not None:
+            if isinstance(entry, _HeapEntry):
                 heapq.heappush(heap, entry)
-            # 第一条就为空（offset 已到 EOF）：留到发布后统一标记 exhausted
+            elif entry == "waiting":
+                # 半行：最小键未知，整轮屏障
+                reader.wait_reason = "partial_line"
+            else:
+                # EOF。已封段=真耗尽；未封段=当前没有更多完整行，
+                # 但它不构成屏障（已有记录都在 offset 之前参与过归并），
+                # 作为堆外路参与本轮，后续若页面需要它补读而仍 EOF，
+                # 再在归并循环里转入 eof 等待
+                pass
+
+        if any(r.wait_reason is not None for r in readers.values()):
+            # 任一路暂时读不到下一条完整记录：不从其他路继续取，
+            # 不发短页，已发布进度原样保留
+            return self._waiting_result(status, readers)
 
         page_records: list[bytes] = []
         try:
@@ -340,11 +528,26 @@ class MergeService:
                 page_records.append(top.raw)
                 reader = readers[top.run_index]
                 nxt = self._next_entry(reader, key_field)
-                if nxt is not None:
+                if isinstance(nxt, _HeapEntry):
                     heapq.heappush(heap, nxt)
+                    continue
+                if nxt == "waiting":
+                    # 归并途中该未封段的半行挡住了下一条：整轮停住，
+                    # 已弹出的记录不发布、不落状态，等待补齐后重跑本轮
+                    reader.wait_reason = "partial_line"
+                    return self._waiting_result(status, readers)
+                # nxt is None：
+                #   未封段 -> 下一条键未知，为保全局有序不能让其他路的
+                #             更大键越过它，整轮等待追加或封段
+                #   已封段 -> 真 EOF，留在堆外，发布后统一标记 exhausted
+                if not reader.state.sealed:
+                    reader.wait_reason = "eof"
+                    return self._waiting_result(status, readers)
 
             if not page_records:
-                # 没有任何待处理记录：收尾结束（无新页，不改动已发布内容）
+                # 没有任何待处理记录。能走到这里说明没有等待态，
+                # 即所有未回收段都已封口且 EOF：收尾结束（无新页，
+                # 不改动已发布内容）
                 for reader in readers.values():
                     reader.state.exhausted = True
                 status.finished = True
@@ -355,6 +558,7 @@ class MergeService:
                     rows=0,
                     finished=True,
                     reclaimed=reclaimed,
+                    waiting=[],
                     status=status,
                 )
 
@@ -381,17 +585,30 @@ class MergeService:
             for idx, reader in readers.items():
                 seg = reader.state
                 if idx not in alive_indexes:
+                    # 能走到发布路径的堆外路必为已封段 EOF：未封段 EOF/
+                    # 半行/缺失都已在上方转等待返回，不会走到这里
+                    if not seg.sealed or reader.f is None:
+                        raise EngineError(
+                            f"内部错误：未封段 {seg.path} 不应在发布时耗尽"
+                        )
                     seg.exhausted = True
                     seg.offset = reader.f.tell()
                 else:
                     seg.offset = held_offsets[idx]
+                # last_key 跟随本轮在该路上读到的最大键（含预读条目），
+                # 重启后继续做路内非降序校验；等待中止时本函数不会执行，
+                # reader 内未提交的 last_key 随句柄丢弃，state 保持旧值
+                seg.last_key = reader.last_key
 
             # 3) 更新作业状态（此时先不置 reclaimed，见 _commit_and_reclaim）
             status.published_pages += 1
             status.total_published_rows += len(page_records)
             status.page_counts.append(len(page_records))
             if not heap:
-                # 所有路都耗尽：只有末页允许短
+                # 堆空且无等待态，意味着所有段都已封口并读尽：
+                # 只有这时末页才允许短，作业结束
+                if not all(s.sealed for s in status.segments):
+                    raise EngineError("内部错误：堆空但仍有未封段，不应发布末页")
                 status.finished = True
             status.next_page_no = status.published_pages + 1
 
@@ -406,15 +623,28 @@ class MergeService:
                 rows=len(page_records),
                 finished=status.finished,
                 reclaimed=reclaimed_now,
+                waiting=[],
                 status=status,
             )
         finally:
             for reader in readers.values():
-                reader.f.close()
+                if reader.f is not None and not reader.f.closed:
+                    reader.f.close()
 
-    def _next_entry(self, reader: _RunReader, key_field: str) -> _HeapEntry | None:
-        """从该路读出下一条记录，返回堆条目；EOF 返回 None。"""
+    def _next_entry(
+        self, reader: _RunReader, key_field: str
+    ) -> "_HeapEntry | str | None":
+        """从该路读出下一条记录。
+
+        返回：
+          - ``_HeapEntry``：读到一条完整记录；
+          - ``"waiting"``：未封段末尾是未写完的半行，等写入方补换行；
+          - ``None``：EOF（已封段=真耗尽；未封段=暂时无完整行，由调用方
+            转入等待态）。
+        同时持续做路内非降序校验，跨重启以持久化的 ``last_key`` 为前键。
+        """
         f = reader.f
+        assert f is not None
         start = f.tell()
         line = f.readline()
         if line == b"":
@@ -423,26 +653,30 @@ class MergeService:
             # 容忍空行：跳过并继续
             reader.seq += 1
             return self._next_entry(reader, key_field)
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError as e:
+        if not line.endswith(b"\n"):
+            # 半行：回到行首，等写入方补齐后下次重读；已封段不可能出现。
+            # 注意半行不产生任何副作用（不更新 last_key/seq），否则重读
+            # 同一行会被误判为键回退。
+            if not reader.state.sealed:
+                f.seek(start)
+                return "waiting"
             raise EngineError(
-                f"{reader.state.path} 偏移 {start} 处不是合法 JSON: {e}"
-            ) from e
-        key = rec.get(key_field)
-        if not isinstance(key, int) or isinstance(key, bool):
-            raise EngineError(
-                f"{reader.state.path} 偏移 {start} 处键字段 {key_field!r} 不是整数"
+                f"{reader.state.path} 偏移 {start} 处末行未以换行结束，"
+                "段已封口不应存在半行"
             )
+        self._check_line(line, key_field, reader.state.path, start, reader.last_key)
+        key = json.loads(line)[key_field]
         entry = _HeapEntry(
             key=key,
             order=reader.state.order,
             seq=reader.seq,
             run_index=reader.index,
             offset=start,
-            raw=line if line.endswith(b"\n") else line + b"\n",
+            raw=line,
+            prev_key=reader.last_key,
         )
         reader.seq += 1
+        reader.last_key = key
         return entry
 
     def _commit_and_reclaim(self, job_id: str, status: JobStatus) -> list[str]:
@@ -482,10 +716,11 @@ class MergeService:
     # 整批跑完
     # ------------------------------------------------------------------ #
     def run_to_end(self, job_id: str, max_pages: int | None = None) -> RunResult:
-        """连续推进到作业结束（或达到 max_pages）。
+        """连续推进到作业结束（或达到 max_pages），追加模式下可能停在等待态。
 
         与反复调用 :meth:`advance` 等价，但只获取一次作业锁，
-        因为 threading.Lock 不可重入。
+        因为 threading.Lock 不可重入。返回值带 ``waiting``：非空表示
+        因未封段暂时给不出完整记录而停下，已发布进度保持不变。
         """
         published: list[int] = []
         with self._get_lock(job_id):
@@ -493,10 +728,25 @@ class MergeService:
                 result = self._advance_locked(job_id)
                 if result.page_no is not None:
                     published.append(result.page_no)
-                if result.finished or (max_pages is not None and len(published) >= max_pages):
+                if result.finished:
                     return RunResult(
                         published=published,
-                        finished=result.finished,
+                        finished=True,
+                        waiting=[],
+                        status=result.status,
+                    )
+                if result.waiting:
+                    return RunResult(
+                        published=published,
+                        finished=False,
+                        waiting=result.waiting,
+                        status=result.status,
+                    )
+                if max_pages is not None and len(published) >= max_pages:
+                    return RunResult(
+                        published=published,
+                        finished=False,
+                        waiting=[],
                         status=result.status,
                     )
 

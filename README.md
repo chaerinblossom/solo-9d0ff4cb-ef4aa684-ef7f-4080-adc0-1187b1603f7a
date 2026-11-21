@@ -5,21 +5,31 @@
 同键按 **路序 → 路内原行序** 输出；每页发布后回收记录已全部发布的段文件；
 进程中断后已发布页保持原样，重启续跑、补做回收，整批 **不漏不重**。
 
+支持两种登记模式：
+
+- **static（默认）**：登记时段文件已完整存在，登记即做一次全量排序校验；
+- **append（追加模式）**：排序进程仍在向各路**独占**的段文件里按整数键
+  非降序追加换行结束的 JSONL，下游可以边追加边读归并结果。写完一路调用
+  封段 API 封口；未封段暂时给不出完整记录时，推进停在等待态并报告在等
+  哪些段，已发布进度保持不变。
+
 ## 目录结构
 
 ```
 app/
   config.py            环境变量配置（MERGE_MOUNT_DIR / MERGE_WORK_DIR）
-  models.py            请求/响应模型与登记校验
-  engine.py            归并引擎：堆归并、原子发布、两阶段回收、崩溃对账
+  models.py            请求/响应模型与登记校验（mode、封段、等待态）
+  engine.py            归并引擎：堆归并、原子发布、两阶段回收、崩溃对账、追加模式
   main.py              FastAPI 应用与 HTTP 端点
 sample/
   input/segments/      3 路本地样例段（含跨段同键 key=5/9、路内同键 key=12）
-  job.demo.json        样例登记请求体（page_size=4）
+  job.demo.json        静态模式样例登记请求体（page_size=4）
+  job.append.json      追加模式样例登记请求体（page_size=3）
 scripts/
   generate_sample.py   生成样例
-  smoke_e2e.py         真实 uvicorn 进程端到端冒烟（含 kill -9 中断重启）
-tests/                 21 项 pytest（引擎/API/边界/崩溃注入）
+  smoke_e2e.py         静态模式真实 uvicorn 进程端到端冒烟（含 kill -9 中断重启）
+  smoke_append.py      追加模式端到端冒烟（半行补齐、封段、等待态、kill -9 续跑）
+tests/                 43 项 pytest（引擎/API/边界/崩溃注入/追加模式）
 Dockerfile
 docker-compose.yml
 requirements.txt
@@ -58,6 +68,28 @@ curl http://127.0.0.1:8000/jobs/demo/pages/1/json
 `merge-work` 命名卷内，`docker compose down`（不加 `-v`）后重新 `up`
 即可续跑。
 
+### 追加模式演示（/docs 里可逐步操作）
+
+`sample/job.append.json` 是一份 `mode="append"` 的登记体。在
+http://127.0.0.1:8000/docs 里：
+
+1. `POST /jobs` 贴入 `sample/job.append.json`（作业 id `demo-append`）；
+2. 先调一次 `POST /jobs/demo-append/advance`：段文件已随样例存在且都有
+   完整行，可正常出页；想体验等待态，可以在宿主机往任一段末尾追加一个
+   **不带换行** 的半行 JSON，再 advance，会得到
+   `page_no=null` + `waiting=[{reason:"partial_line",...}]`，
+   已发布页数不变；补上换行后重新 advance 即继续；
+3. 一路写完后调
+   `POST /jobs/demo-append/segments/{order}/seal` 封段：
+   末行没写完返回 **409**；重复封段返回 `sealed_already=true` 且不改进度；
+4. 所有段封口且读尽后才会发末页短页并 `finished=true`，段文件随后回收。
+
+也可以直接跑脚本看全自动演示（真实 uvicorn 进程，含 kill -9 重启）：
+
+```bash
+python scripts/smoke_append.py
+```
+
 ## 不用容器的本地运行
 
 ```bash
@@ -73,15 +105,17 @@ MERGE_MOUNT_DIR=$PWD/sample/input MERGE_WORK_DIR=$PWD/sample/work \
 | --- | --- | --- |
 | GET  | `/healthz` | 健康检查 |
 | GET  | `/mount` | 列出挂载目录内的 JSONL，登记时照抄相对路径 |
-| POST | `/jobs` | 登记作业：`job_id`、`key_field`、`page_size`、`segments[{path,order}]` |
-| GET  | `/jobs` / `/jobs/{id}` | 作业列表 / 状态（偏移、耗尽、回收标记、页计数） |
-| POST | `/jobs/{id}/advance` | 推进一轮：发布下一页并回收耗尽段；已结束时 `page_no=null` |
-| POST | `/jobs/{id}/run?max_pages=` | 服务端连续推进到结束（可限页数） |
+| POST | `/jobs` | 登记作业：`mode`（static/append）、`job_id`、`key_field`、`page_size`、`segments[{path,order}]` |
+| GET  | `/jobs` / `/jobs/{id}` | 作业列表 / 状态（封口、偏移、耗尽、回收标记、页计数） |
+| POST | `/jobs/{id}/segments/{order}/seal` | 追加模式封段；半行 409，重复封段幂等（`sealed_already=true`） |
+| POST | `/jobs/{id}/advance` | 推进一轮：发布下一页并回收耗尽段；等待态/已结束时 `page_no=null` |
+| POST | `/jobs/{id}/run?max_pages=` | 服务端连续推进；追加模式遇等待会停下并返回 `waiting` |
 | GET  | `/jobs/{id}/pages` | 已发布页清单 |
 | GET  | `/jobs/{id}/pages/{n}` | 单页读取，`application/x-ndjson` 流式输出 |
 | GET  | `/jobs/{id}/pages/{n}/json` | 同页内容的 JSON 数组形式 |
 
 分页规则：除末页外每页严格等于 `page_size`，只有末页可短。
+追加模式下只有**所有段都封口且读尽**才允许发末页短页。
 
 ## 实现要点
 
@@ -122,12 +156,44 @@ MERGE_MOUNT_DIR=$PWD/sample/input MERGE_WORK_DIR=$PWD/sample/work \
 状态只持久化各路 **下一条待比较记录的起始字节偏移**。注意堆中持有的
 记录是预读出来的，存活路必须存堆条目里的 `entry.offset` 而不是
 `f.tell()`，否则重启会跳过该记录（该 bug 由测试先行捕获并修复）。
+封段标记 `sealed` 与路内校验基准 `last_key` 同样落在 state.json，
+重启后继续有效。
+
+### 5. 追加模式（mode="append"）
+
+**写入约定**：每一路独占自己的段文件，只能在末尾按整数键非降序追加
+以换行结束的 JSONL；一条记录没写完时末尾允许暂时没有换行（半行）。
+登记时段文件可以尚不存在，登记只校验当时的完整行，半行跳过。
+
+**封段** `POST /jobs/{id}/segments/{order}/seal`：
+
+- 末行未以换行结束 -> `409 SegmentNotReady`，状态不变；
+- 封段前对整段做一次全量排序/JSON 校验，写入方违约（坏 JSON、键非
+  整数、键回退）在此集中暴露；
+- 重复封段（含 static 模式）幂等，返回 `sealed_already=true`，
+  不改变任何进度；
+- 段文件从未出现视同空段，允许直接封口。
+
+**等待态（waiting）**：推进时若任一未封段暂时读不到下一条完整记录，
+整轮停住——已弹出的记录不发布、不落状态，已发布进度原样保留，并在
+`waiting` 里逐路给出原因：
+
+- `missing`：段文件还没出现，最小键完全未知；
+- `partial_line`：末行是没写完的半行（重读时回退到行首，半行不产生
+  任何校验副作用，补齐换行后下次原样重读）；
+- `eof`：当前完整行已读尽，等写入方追加下一条，或调封段宣告结束。
+
+`advance` 与 `run` 都返回 `waiting`；`run` 在等待处停下，已发布的页
+保持不变，追加/封段后再次调用即可继续。同键规则与 static 完全一致；
+只有所有段封口且读尽才发末页短页。段文件在 **封口且记录全数发布**
+后才回收，未封段文件始终保留。
 
 ## 自测
 
 ```bash
-.venv/bin/python -m pytest -q                      # 21 项单元/API/崩溃注入测试
-.venv/bin/python scripts/smoke_e2e.py             # 真实进程 + kill -9 端到端
+python -m pytest -q                      # 43 项单元/API/崩溃注入/追加模式测试
+python scripts/smoke_e2e.py              # 静态模式真实进程 + kill -9 端到端
+python scripts/smoke_append.py           # 追加模式端到端（半行/封段/等待/重启）
 ```
 
 覆盖内容：
@@ -138,14 +204,22 @@ MERGE_MOUNT_DIR=$PWD/sample/input MERGE_WORK_DIR=$PWD/sample/work \
 - 页 rename 前 / 后两种崩溃注入，重启后不漏不重；
 - unlink 后、回收标记提交前崩溃，重启补做回收；
 - 多次重启后已发布页字节不变；200 行数据逐页推进并穿插重启的全量校验；
-- 空段、单段、页大小大于总行数、同键跨页、空行容忍、目录穿越与登记校验。
+- 空段、单段、页大小大于总行数、同键跨页、空行容忍、目录穿越与登记校验；
+- 追加模式：缺文件/半行/EOF 三种等待态、等待不发短页且进度不变、
+  半行补齐不丢记录、封段 409 与幂等、封段/偏移/进度重启续跑、
+  追加中键回退被拒、追加模式并发推进串行化。
 
 ## 余项 / 约束
 
-- 本环境未安装 Docker，镜像构建与 `docker compose up` 未在本机实跑，
-  但 Dockerfile/compose 仅做常规 uvicorn 封装，同等流程已用 venv +
-  uvicorn 真实进程（含 kill -9 重启）验证。
+- 本环境未安装 Docker，镜像构建与 `docker compose up` 未在本机实跑；
+  已用 compose 同款环境变量 + uvicorn 真实进程（含 kill -9 重启）验证，
+  Dockerfile/compose 仅做常规 uvicorn 封装，`/docs` 与封段端点的
+  OpenAPI Schema 已实测可见。
 - 状态与页文件面向单实例设计；多副本挂载同一卷不在支持范围
   （作业内有线程锁，但没有跨进程分布式锁）。
-- 段文件登记时做一次全量流式排序校验，超大段的登记耗时与段大小线性相关。
+- static 模式登记时做一次全量流式排序校验，超大段的登记耗时与段大小
+  线性相关；append 模式登记只校验当时的完整行，路内排序在归并读取时
+  增量校验、封段时再全量复核。
+- 追加模式假定写入方只在文件末尾 **追加**（O_APPEND 语义）；中途改写
+  已存在的字节会破坏偏移语义，不在支持范围。
 - 输出页保留输入行的原始 JSON 文本（规范化行尾），不重排字段。
